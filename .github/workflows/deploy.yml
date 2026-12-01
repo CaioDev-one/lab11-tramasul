@@ -9,14 +9,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: tramasul-deploy
+  cancel-in-progress: false
+
 jobs:
   build-test:
     name: Build e teste Docker
     runs-on: ubuntu-latest
 
     steps:
-      - name: Baixar codigo do GitHub
-        uses: actions/checkout@v4
+      - name: Baixar codigo
+        uses: actions/checkout@v5
 
       - name: Construir imagem Docker
         run: docker build -t tramasul:latest .
@@ -24,12 +28,57 @@ jobs:
       - name: Iniciar container de teste
         run: docker run -d --name teste -p 8080:80 tramasul:latest
 
-      - name: Testar funcionamento do site
-        run: |
-          curl --fail --retry 10 --retry-connrefused http://localhost:8080
-          echo "Site funcionando corretamente!"
+      - name: Testar site
+        run: curl --fail --retry 10 --retry-connrefused http://localhost:8080
 
-      - name: Limpar ambiente de teste
+      - name: Limpar ambiente
         if: always()
         run: docker rm -f teste
+
+  deploy:
+    name: Deploy automatico na AWS EC2
+    needs: build-test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Configurar SSH
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Atualizar site na EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -o StrictHostKeyChecking=yes \
+            -o BatchMode=yes \
+            "$EC2_USER@$EC2_HOST" \
+            bash -s -- "$COMMIT_SHA" <<'EOF'
+          set -e
+          cd ~/tramasul
+          git fetch origin main
+          git checkout --detach "$1"
+          chmod 644 index.html
+          sudo docker build -t tramasul:latest .
+          sudo docker rm -f tramasul
+          sudo docker run -d --name tramasul \
+            --restart unless-stopped \
+            -p 80:80 tramasul:latest
+          curl --fail --retry 10 --retry-connrefused http://localhost
+          EOF
+
+      - name: Limpar chave SSH
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
+
 
